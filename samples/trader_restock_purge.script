@@ -1,0 +1,126 @@
+-- Trader Restock Weapon Purge
+--
+-- Weapons the player sells to a trader never leave that trader's stock. Armour,
+-- ammo, consumables and never-equipped guns all clear on the next restock, so the
+-- leftovers look hand-picked -- but the discriminator is the weapon CLASS plus
+-- slot history, not who made the gun. Stock Anomaly engine bug, not pack-specific.
+--
+-- Restock path: trade_manager.update -> npc:buy_supplies(config, str)
+--   CInventoryOwner::buy_supplies -> CPurchaseList::process -> sell_useless_items()
+-- sell_useless_items() is the one place a trader's inventory is emptied, and it
+-- spares (xray-monolith, src/xrGame/InventoryOwner.cpp):
+--
+--   if (smart_cast<CBolt*>(item))                continue;   -- bolts
+--   if (item->CurrSlot() && item->cast_weapon()) continue;   -- <-- the bug
+--   if (pda->GetOriginalOwnerID() == ID())       continue;   -- own PDA
+--   item->object().DestroyObject();
+--
+-- The intent of line 2 is "don't take an NPC's equipped gun", but it tests
+-- CurrSlot() -- the slot NUMBER field -- instead of InSlot(item). And
+-- CInventory::Ruck() (src/xrGame/Inventory.cpp:484-544) only writes
+-- m_ItemCurrPlace.type when an item moves to the backpack; slot_id is written in
+-- Slot() and never cleared. With NO_ACTIVE_SLOT = 0 and KNIFE_SLOT = 1
+-- (src/xrServerEntities/inventory_space.h), any weapon that has EVER sat in a
+-- slot keeps a non-zero slot_id for the rest of its life and is therefore immune
+-- to every future restock, wherever it ends up. That covers the gun you carried
+-- and every gun looted off a corpse that was holding it.
+--
+-- The engine can't be patched, so this does the job sell_useless_items() meant to
+-- do: right before a restock actually fires, release the trader's weapons that
+-- are not genuinely in one of his slots. Worst case it deletes stock the engine
+-- would have destroyed microseconds later, which is why the purge runs BEFORE the
+-- base call and not after -- afterwards it would race the freshly spawned stock.
+
+-- trade_manager.script:10-15 -- its copy is local, and this is the only reason
+-- this file needs one.
+local function t2c(t)
+	if not t then return nil end
+	local ct = game.CTime()
+	ct:set(t.Y, t.M, t.D, t.h, t.m, t.s, t.ms)
+	return ct
+end
+
+-- Mirrors every early-out in trade_manager.update (trade_manager.script:132-195)
+-- up to the npc:buy_supplies call. True only when THIS call will wipe and restock.
+-- aaaa_script_fixes_mp.script:766-791 calls update on a 12h timer while the eco
+-- restock factor defaults to 24h, so "update was called" is not "restock happens"
+-- -- purging on the wrong call would evaporate the trader's stock with nothing
+-- respawned to replace it.
+local function restock_imminent(npc, force_refresh)
+	local tm = trade_manager.get_trade_profile(npc:id())
+	if not (tm and tm.cfg_ltx) then return false end
+
+	local config = trade_manager.get_trade_cfg(tm.cfg_ltx)
+	if not config then return false end
+
+	-- No buy_supplies, or an EMPTY one: update returns before buy_supplies, so
+	-- nothing is wiped. The empty case is not hypothetical -- trade_companion.ltx
+	-- and gulag_job_trade_buy_sell.ltx both #include trade_generic.ltx, which
+	-- ships a bare `buy_supplies =`. An empty string is truthy in Lua, so testing
+	-- only for nil would purge a companion's non-slotted weapons every restock
+	-- tick with nothing respawned to replace them.
+	local supplies = config:r_string_ex("trader", "buy_supplies")
+	if not supplies or supplies == "" then return false end
+
+	if force_refresh or not tm.resupply_time then return true end
+
+	local restock_time = game_difficulties.get_eco_factor("restock") or 24
+	return game.get_game_time():diffSec(t2c(tm.resupply_time)) >= (restock_time * 3600)
+end
+
+-- Slots 1..14: xlibs xinventory.script documents LAST_MAIN_SLOT = 14 as the
+-- runtime slot count (system.ltx ships slot_persistent_1..14); ItemFromSlot is
+-- unbounded, so 15+ is OOB UB.
+local function equipped_ids(npc)
+	local ids = {}
+	for i = 1, 14 do
+		local itm = npc:item_in_slot(i)
+		if itm then
+			ids[itm:id()] = true
+		end
+	end
+	return ids
+end
+
+--- Release every weapon in this NPC's inventory that is not in one of his slots.
+--- Public so it can be driven from the console for a check:
+---   run_string zzz_trader_restock_purge.purge(level.get_target_obj())
+--- @param npc game_object Online trader
+--- @return number Count released
+function purge(npc)
+	if not npc then return 0 end
+
+	local keep = equipped_ids(npc)
+	local doomed = {}
+
+	-- Collect first, release after: alife_release during iterate_inventory would
+	-- mutate the container being walked.
+	npc:iterate_inventory(function(_, itm)
+		if itm and IsWeapon(itm) and not keep[itm:id()] then
+			doomed[#doomed + 1] = itm
+		end
+	end, npc)
+
+	for i = 1, #doomed do
+		alife_release(doomed[i])
+	end
+
+	if #doomed > 0 then
+		printf("TRADER_PURGE: trader=[%s] released=[%s]", npc:name(), #doomed)
+	end
+
+	return #doomed
+end
+
+function on_game_start()
+	-- Module table field, not a bare global: a bare `update = ...` would write to
+	-- this script's own namespace and every caller would keep the original.
+	local base_update = trade_manager.update
+
+	trade_manager.update = function(npc, force_refresh, ...)
+		if npc and restock_imminent(npc, force_refresh) then
+			purge(npc)
+		end
+		return base_update(npc, force_refresh, ...)
+	end
+end
