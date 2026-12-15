@@ -1,0 +1,281 @@
+diff --git a/src/xrEngine/EngineThreading.cpp b/src/xrEngine/EngineThreading.cpp
+index 28e2b41..add1cdd 100644
+--- a/src/xrEngine/EngineThreading.cpp
++++ b/src/xrEngine/EngineThreading.cpp
+@@ -121,10 +121,18 @@ void XRay::Engine::CalculateBonesThread()
+ 
+ extern BOOL psLua_ParallelGC;
+ int psLua_ParallelGC_CallAmount = 25;
++
++// frame_timeline: how long this frame's GameThread body and Lua GC task ran. Written here on the worker, read by
++// on_idle after secondary_tasks.wait(), which orders the two.
++extern int ps_frame_timeline;
++u64 g_frame_timeline_game_ticks = 0;
++u64 g_frame_timeline_gc_ticks = 0;
++
+ void XRay::Engine::GameThread()
+ {
+ 	PROF_THREAD("Secondary Task 2")
+-		
++	const u64 game_t0 = ps_frame_timeline ? CPU::QPC() : 0;
++
+ 	// we has granted permission to execute
+ 	if (g_hud)
+ 	{
+@@ -167,6 +175,7 @@ void XRay::Engine::GameThread()
+     static auto LuaGC = []()
+     {
+         PROF_EVENT("seqLuaGC");
++        const u64 gc_t0 = ps_frame_timeline ? CPU::QPC() : 0;
+         // Do at least once
+         do
+         {
+@@ -178,6 +187,8 @@ void XRay::Engine::GameThread()
+             }
+ 
+         } while (Device.isRendering && Device.LuaGCCount < psLua_ParallelGC_CallAmount);
++        if (gc_t0)
++            g_frame_timeline_gc_ticks = CPU::QPC() - gc_t0;
+     };
+     if (psLua_ParallelGC && Device.LuaGC)
+         Device.secondary_tasks.run(LuaGC);
+@@ -186,4 +197,7 @@ void XRay::Engine::GameThread()
+ 		PROF_EVENT("seqFrameMT");
+ 		Device.seqFrameMT.Process(rp_Frame);
+ 	}
++
++	if (game_t0)
++		g_frame_timeline_game_ticks = CPU::QPC() - game_t0;
+ }
+diff --git a/src/xrEngine/device.cpp b/src/xrEngine/device.cpp
+index 5a811a2..bcdc65f 100644
+--- a/src/xrEngine/device.cpp
++++ b/src/xrEngine/device.cpp
+@@ -43,6 +43,12 @@
+ 
+ #pragma comment( lib, "d3dx9.lib" )
+ 
++#include <pdh.h>
++#include <pdhmsg.h>
++#include <atomic>
++#include <thread>
++#pragma comment( lib, "pdh.lib" ) // frame_timeline GPU usage, no project change needed
++
+ ENGINE_API CRenderDevice Device;
+ ENGINE_API CLoadScreenRenderer load_screen_renderer;
+ ENGINE_API CRenderDevice* DevicePtr = nullptr;
+@@ -338,6 +344,128 @@ void mt_FreezeThread(void *ptr) {
+ 	}
+ }
+ 
++// [FRAME] frame_timeline 1: where each gameplay frame's wall time goes, logged once a second as per-frame averages.
++//   upd  game update on this thread (FrameMove/seqFrame)      pre  particles, matrices, parallel-task launch
++//   rnd  scene render (Begin + seqRender)                      prs  stats overlay + End/Present
++//   wait this thread idle until the parallel tasks finish      out  outside on_idle (message pump)
++//   game / gc  how long the parallel GameThread body and Lua GC task ran (EngineThreading.cpp)
++//   gpu  this process's 3D engine utilisation, the counter Task Manager shows. It is sampled on its own thread
++//        and the line is only written while frames render, so alt-tab (rendering stops) never shows up as 0%.
++extern int ps_frame_timeline;
++extern u64 g_frame_timeline_game_ticks, g_frame_timeline_gc_ticks;
++
++namespace
++{
++	struct FrameTimeline
++	{
++		u64 upd, pre, rnd, prs, wait, out, game, gc, max_frame;
++		u64 window_start; // 0 = window not open yet
++		u32 frames;
++	} g_frame_timeline{};
++	u64 g_frame_timeline_last_end = 0;
++	std::atomic<float> g_gpu3d_util{ -1.f };
++
++	// Sums "\GPU Engine(*)\Utilization Percentage" over this process's 3D engine instances once a second.
++	// The full wildcard is filtered here because partial instance wildcards are not reliably supported.
++	void gpu_util_thread()
++	{
++		PDH_HQUERY query = nullptr;
++		PDH_HCOUNTER counter = nullptr;
++		if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS ||
++			PdhAddEnglishCounterW(query, L"\\GPU Engine(*)\\Utilization Percentage", 0, &counter) != ERROR_SUCCESS)
++		{
++			Msg("! [FRAME] GPU Engine performance counter unavailable, gpu stays n/a");
++			return;
++		}
++
++		wchar_t pid_tag[32];
++		swprintf_s(pid_tag, L"pid_%lu_", GetCurrentProcessId());
++		xr_vector<u8> buf;
++		PdhCollectQueryData(query); // utilisation is a rate counter, the first sample only sets the base
++		for (;;)
++		{
++			Sleep(1000);
++			if (PdhCollectQueryData(query) != ERROR_SUCCESS)
++				continue;
++			DWORD size = 0, count = 0;
++			if (PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &size, &count, nullptr) != PDH_MORE_DATA)
++				continue;
++			buf.resize(size);
++			auto items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buf.data());
++			if (PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &size, &count, items) != ERROR_SUCCESS)
++				continue;
++			double sum = 0.0;
++			for (DWORD i = 0; i < count; ++i)
++				if (wcsstr(items[i].szName, pid_tag) && wcsstr(items[i].szName, L"engtype_3D") &&
++					items[i].FmtValue.CStatus == PDH_CSTATUS_VALID_DATA)
++					sum += items[i].FmtValue.doubleValue;
++			g_gpu3d_util = float(sum);
++		}
++	}
++
++	float frame_ms(u64 ticks, u32 frames)
++	{
++		return float(double(ticks) * 1000.0 / double(CPU::qpc_freq) / double(frames));
++	}
++
++	// t[0] on_idle start .. t[5] after secondary_tasks.wait(), see the legend above. A frame that did not render
++	// (inactive window, alt-tab) drops the window in progress, so every logged line covers rendered frames only.
++	void frame_timeline_end_frame(const u64 (&t)[6], bool rendered)
++	{
++		static bool gpu_thread_started = false;
++		if (!gpu_thread_started)
++		{
++			gpu_thread_started = true;
++			std::thread(gpu_util_thread).detach(); // never stopped, Sleep()s once a second until exit
++		}
++
++		FrameTimeline& s = g_frame_timeline;
++		const u64 out = g_frame_timeline_last_end ? t[0] - g_frame_timeline_last_end : 0;
++		const u64 frame = g_frame_timeline_last_end ? t[5] - g_frame_timeline_last_end : 0;
++		g_frame_timeline_last_end = t[5];
++		const u64 game = g_frame_timeline_game_ticks, gc = g_frame_timeline_gc_ticks;
++		g_frame_timeline_game_ticks = g_frame_timeline_gc_ticks = 0;
++		if (!rendered)
++		{
++			s.window_start = 0;
++			return;
++		}
++		if (!s.window_start) // first frame after enabling or after a non-rendered frame: open the window
++		{
++			s = {};
++			s.window_start = t[5];
++			return;
++		}
++
++		++s.frames;
++		s.upd += t[1] - t[0];
++		s.pre += t[2] - t[1];
++		s.rnd += t[3] - t[2];
++		s.prs += t[4] - t[3];
++		s.wait += t[5] - t[4];
++		s.out += out;
++		s.game += game;
++		s.gc += gc;
++		s.max_frame = _max(s.max_frame, frame);
++		if (t[5] - s.window_start < CPU::qpc_freq)
++			return;
++
++		const u32 f = s.frames;
++		const float gpu = g_gpu3d_util;
++		string32 gpu_s;
++		if (gpu < 0.f)
++			xr_strcpy(gpu_s, "n/a");
++		else
++			xr_sprintf(gpu_s, "%.0f%%", gpu);
++		Msg("[FRAME] %uf %.2fms max %.2f | upd %.2f pre %.2f rnd %.2f prs %.2f wait %.2f out %.2f | game %.2f gc %.2f | gpu3d %s",
++			f, frame_ms(t[5] - s.window_start, f), frame_ms(s.max_frame, 1), frame_ms(s.upd, f), frame_ms(s.pre, f),
++			frame_ms(s.rnd, f), frame_ms(s.prs, f), frame_ms(s.wait, f), frame_ms(s.out, f), frame_ms(s.game, f),
++			frame_ms(s.gc, f), gpu_s);
++		s = {};
++		s.window_start = t[5];
++	}
++}
++
+ void CRenderDevice::on_idle()
+ {
+ 
+@@ -373,6 +501,12 @@ void CRenderDevice::on_idle()
+ 		return;
+ 	}
+ 
++	// frame_timeline probes, see frame_timeline_end_frame
++	const bool frame_timeline = !!ps_frame_timeline;
++	u64 fst[6] = {};
++	if (frame_timeline)
++		fst[0] = CPU::QPC();
++
+ 	if (!Device.dwPrecacheFrame && !g_SASH.IsBenchmarkRunning() && g_bLoaded)
+ 	{
+ 		PROF_EVENT("Start xrSASH Benchmark");
+@@ -406,6 +540,8 @@ void CRenderDevice::on_idle()
+ 	}
+ 
+ 	FrameMove();
++	if (frame_timeline)
++		fst[1] = CPU::QPC();
+ 
+     if (g_pGamePersistent != nullptr)
+     {
+@@ -522,6 +658,10 @@ void CRenderDevice::on_idle()
+ 	}
+ #endif // ECO_RENDER END
+ 
++	bool frame_rendered = false;
++	if (frame_timeline)
++		fst[2] = fst[3] = fst[4] = CPU::QPC(); // an inactive window skips the render block
++
+ #ifndef DEDICATED_SERVER
+ 	Statistic->RenderTOTAL_Real.FrameStart();
+ 	Statistic->RenderTOTAL_Real.Begin();
+@@ -531,6 +671,8 @@ void CRenderDevice::on_idle()
+ 		START_PROFILE("Process seqRender");
+ 		seqRender.Process(rp_Render);
+ 		STOP_PROFILE;
++		if (frame_timeline)
++			fst[3] = CPU::QPC();
+ 
+ 		if (psDeviceFlags.test(rsCameraPos) || psDeviceFlags.test(rsStatistic) || Statistic->errors.size())
+ 		{
+@@ -539,6 +681,9 @@ void CRenderDevice::on_idle()
+ 		}
+ 
+ 		End();
++		if (frame_timeline)
++			fst[4] = CPU::QPC();
++		frame_rendered = true;
+ 	}
+ 	Statistic->RenderTOTAL_Real.End();
+ 	Statistic->RenderTOTAL_Real.FrameEnd();
+@@ -547,6 +692,13 @@ void CRenderDevice::on_idle()
+ 	Device.isRendering = false;
+ 
+ 	secondary_tasks.wait();
++	if (frame_timeline)
++	{
++		fst[5] = CPU::QPC();
++		frame_timeline_end_frame(fst, frame_rendered);
++	}
++	else
++		g_frame_timeline.window_start = g_frame_timeline_last_end = 0;
+ 
+ 	if (psLua_ParallelGC_debug && psLua_ParallelGC && Device.LuaGCDebug)
+ 	{
+diff --git a/src/xrEngine/xr_ioc_cmd.cpp b/src/xrEngine/xr_ioc_cmd.cpp
+index 7b2ba26..c0f68a4 100644
+--- a/src/xrEngine/xr_ioc_cmd.cpp
++++ b/src/xrEngine/xr_ioc_cmd.cpp
+@@ -1066,6 +1066,7 @@ extern int g_ai_unlimited_ammo;
+ float g_AimLookFactor = 1.f;
+ 
+ int ps_framelimiter = 0;
++int ps_frame_timeline = 0; // once-per-second [FRAME] log of where each frame's time goes + GPU 3D usage, 0 = off (device.cpp)
+ extern u32 g_crosshair_color;
+ float g_freelook_z_offset;
+ float g_ironsights_factor = 1.25f;
+@@ -1294,6 +1295,7 @@ void CCC_Register()
+ 	CMD1(CCC_HideConsole, "hide");
+ 
+ 	CMD4(CCC_Integer, "r__framelimit", &ps_framelimiter, 0, 500);
++	CMD4(CCC_Integer, "frame_timeline", &ps_frame_timeline, 0, 1);
+ 	CMD3(CCC_Mask, "rs_refresh_60hz", &psDeviceFlags, rsRefresh60hz);
+ 	CMD2(CCC_Color, "g_crosshair_color", &g_crosshair_color);
+ 	CMD4(CCC_Float, "mouse_sens_aim", &g_AimLookFactor, 0.01f, 5.0f);

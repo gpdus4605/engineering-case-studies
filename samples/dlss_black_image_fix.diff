@@ -1,0 +1,193 @@
+diff --git a/src/Layers/xrRender/xrRender_console.cpp b/src/Layers/xrRender/xrRender_console.cpp
+index 31a59a1..01c3f15 100644
+--- a/src/Layers/xrRender/xrRender_console.cpp
++++ b/src/Layers/xrRender/xrRender_console.cpp
+@@ -404,6 +404,4 @@ int   ps_ssfx_reflex           = 0;    // 0 = off, 1 = low-latency, 2 = low-late
+ int   ps_r_dlsspreset_token    = 0;    // sl::DLSSPreset value
+ int   ps_ssfx_upscaler_automipmap = 1; // auto texture mip bias from the render scale
+-int   ps_ssfx_dlss_bypass         = 0;    // diagnostic -- remove once DLSS output is confirmed
+-float ps_ssfx_dlss_mvscale        = 1.0f; // diagnostic -- remove once DLSS output is confirmed
+ 
+ // Live re-apply hooks, set by StreamlineWrapper.cpp (R4); stay null in render layers without Streamline.
+@@ -1614,6 +1612,4 @@ void xrRender_initconsole()
+ 	{ static CCC_SLInteger c("ssfx_upscaler_automipmap", &ps_ssfx_upscaler_automipmap, 0, 1, &g_sl_on_upscaler_change); Console->AddCommand(&c); }
+ 	CMD4(CCC_Float, "ssfx_upscaler_sharp", &ps_ssfx_upscaler_sharp, 0.0f, 2.0f);
+-	CMD4(CCC_Integer, "ssfx_dlss_bypass", &ps_ssfx_dlss_bypass, 0, 1);            // diagnostic -- remove once DLSS output is confirmed
+-	CMD4(CCC_Float, "ssfx_dlss_mvscale", &ps_ssfx_dlss_mvscale, -4.0f, 4.0f);    // diagnostic -- remove once DLSS output is confirmed
+ 
+ 	CMD4(CCC_Vector4, "ssfx_motionblur", &ps_ssfx_motionblur, Fvector4().set(1, 0, 0, 0), Fvector4().set(16, 2, 1, 100));
+diff --git a/src/Layers/xrRender/xrRender_console.h b/src/Layers/xrRender/xrRender_console.h
+index 24696a0..ad44b7b 100644
+--- a/src/Layers/xrRender/xrRender_console.h
++++ b/src/Layers/xrRender/xrRender_console.h
+@@ -15,6 +15,4 @@ extern ECORE_API int ps_ssfx_reflex;           // 0 = off, 1 = low-latency, 2 =
+ extern ECORE_API int ps_r_dlsspreset_token;    // sl::DLSSPreset value (0 = default, 6 = F, 10..13 = J..M)
+ extern ECORE_API int ps_ssfx_upscaler_automipmap; // 1 = auto texture mip bias from the render scale
+-extern ECORE_API int ps_ssfx_dlss_bypass;         // diagnostic -- remove once DLSS output is confirmed. 1 = run DLSS, discard its output (DLAA only)
+-extern ECORE_API float ps_ssfx_dlss_mvscale;      // diagnostic -- remove once DLSS output is confirmed. Multiplies mvecScale; 0 = "nothing moved"
+ extern ECORE_API xr_token ssfx_upscaler_token[];
+ extern ECORE_API xr_token ssfx_upscaler_res_token[];
+diff --git a/src/Layers/xrRenderPC_R4/StreamlineWrapper.cpp b/src/Layers/xrRenderPC_R4/StreamlineWrapper.cpp
+index 39ae218..7273183 100644
+--- a/src/Layers/xrRenderPC_R4/StreamlineWrapper.cpp
++++ b/src/Layers/xrRenderPC_R4/StreamlineWrapper.cpp
+@@ -172,4 +172,5 @@ void SLWrapper::SL_SetupResolution()
+         SL_DLSS_Init();
+ #endif
++    ApplyAutoMipBias(); // needs Real_* from UpdateRenderScale above
+     // Always log the full state -- this is the ground truth for diagnosing render-path issues.
+     Msg("- UPSCALING : setup [ upscaler=%d resolution_token=%d preset=%d ] render %ux%u -> output %ux%u [ %.0f%% ]",
+@@ -223,5 +224,7 @@ void SLWrapper::SL_Init()
+ 
+     sl::Preferences pref{};
+-    static const sl::Feature feats[] = { sl::kFeatureDLSS, sl::kFeatureReflex, sl::kFeaturePCL };
++    // DLSS Super Resolution only. Reflex/PCL are out of scope for this port (they were loaded and fed a
++    // per-frame PCL ping without anything using them).
++    static const sl::Feature feats[] = { sl::kFeatureDLSS };
+     pref.featuresToLoad    = feats;
+     pref.numFeaturesToLoad = _countof(feats);
+@@ -238,6 +241,7 @@ void SLWrapper::SL_Init()
+ 
+     // Route Streamline's own diagnostics into the engine log. DLSS can fail to produce an image while
+-    // every sl* call still returns eOk; this is the only way to see why.
+-    pref.logLevel          = sl::LogLevel::eVerbose;
++    // every sl* call still returns eOk, and these lines are the only place the real error shows up.
++    // eVerbose (per-resource NGX traces) was what cracked the black-image bug; eDefault keeps the errors.
++    pref.logLevel          = sl::LogLevel::eDefault;
+     pref.logMessageCallback = &sl_log_cb;
+ 
+@@ -310,7 +314,4 @@ void SLWrapper::SL_Init()
+     }
+ 
+-    SL_Reflex_Init();
+-    Device.slDoPCL = m_SLInit; // enable PCL latency markers once Streamline is live
+-    ApplyAutoMipBias();
+     // FSR3Wrapper::InitFSR3();  // separate AMD path, intentionally not ported here.
+ #endif
+@@ -489,9 +490,11 @@ bool SLWrapper::SL_DLSS_Evaluate() // plan Section 4 (corrected) + Addendum D ca
+     // though slEvaluateFeature still returns eOk.
+     consts.cameraViewToClip  = sl_mat(Device.mProject);
+-    consts.clipToCameraView  = sl_mat(Device.mInvProject);
++    Fmatrix invProject;
++    sl_inv44(Device.mProject, invProject);                 // Device.mInvProject is a 4x3 inverse -- wrong here
++    consts.clipToCameraView  = sl_mat(invProject);
+     consts.clipToLensClip    = sl_ident();                 // optional, no lens distortion
+ 
+     Fmatrix clipToWorld, c2p, p2c;
+-    clipToWorld.mul(Device.mInvView, Device.mInvProject);  // X-Ray mul(A,B) == apply B, then A
++    clipToWorld.mul(Device.mInvView, invProject);          // X-Ray mul(A,B) == apply B, then A
+     c2p.mul(Device.mFullTransform_prev, clipToWorld);      // current clip -> world -> previous clip
+     sl_inv44(c2p, p2c);
+@@ -511,8 +514,7 @@ bool SLWrapper::SL_DLSS_Evaluate() // plan Section 4 (corrected) + Addendum D ca
+     consts.motionVectorsJittered  = sl::Boolean::eFalse;
+ 
+-    // ssfx_dlss_mvscale is a debug lever: 0 tells DLSS the scene is static, which isolates whether the
+-    // motion vectors are what is breaking the temporal accumulation.
+-    consts.mvecScale.x = -1.0f * ps_ssfx_dlss_mvscale;
+-    consts.mvecScale.y = -1.0f * ps_ssfx_dlss_mvscale;
++    // SSS motion vectors are UV-space current-minus-previous; DLSS wants current->previous, hence -1.
++    consts.mvecScale.x = -1.0f;
++    consts.mvecScale.y = -1.0f;
+     consts.cameraNear  = Device.ViewportNear;
+     consts.cameraFar   = g_pGamePersistent->pEnvironment->CurrentEnv->far_plane; // verify field on activation
+@@ -557,10 +559,12 @@ bool SLWrapper::SL_DLSS_Evaluate() // plan Section 4 (corrected) + Addendum D ca
+     sl::Extent extOne   { 0, 0, 1, 1 };
+ 
++    // Inputs must be UAV-bound textures (see r4_rendertarget.cpp) -- otherwise NGX reads unrelated GPU memory.
++    const sl::ResourceLifecycle inLife = sl::ResourceLifecycle::eValidUntilEvaluate;
+     sl::ResourceTag inputs[5] = {
+-        sl::ResourceTag{ &colorIn,  sl::kBufferTypeScalingInputColor,  sl::ResourceLifecycle::eValidUntilEvaluate, &extRender },
++        sl::ResourceTag{ &colorIn,  sl::kBufferTypeScalingInputColor,  inLife,                                     &extRender },
+         sl::ResourceTag{ &colorOut, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eValidUntilEvaluate, &extTarget },
+-        sl::ResourceTag{ &depth,    sl::kBufferTypeDepth,              sl::ResourceLifecycle::eValidUntilEvaluate, &extRender },
+-        sl::ResourceTag{ &mvec,     sl::kBufferTypeMotionVectors,      sl::ResourceLifecycle::eValidUntilEvaluate, &extRender },
+-        sl::ResourceTag{ &expos,    sl::kBufferTypeExposure,           sl::ResourceLifecycle::eValidUntilEvaluate, &extOne    },
++        sl::ResourceTag{ &depth,    sl::kBufferTypeDepth,              inLife,                                     &extRender },
++        sl::ResourceTag{ &mvec,     sl::kBufferTypeMotionVectors,      inLife,                                     &extRender },
++        sl::ResourceTag{ &expos,    sl::kBufferTypeExposure,           inLife,                                     &extOne    },
+     };
+     {
+diff --git a/src/Layers/xrRenderPC_R4/r4.cpp b/src/Layers/xrRenderPC_R4/r4.cpp
+index 9906267..37804cf 100644
+--- a/src/Layers/xrRenderPC_R4/r4.cpp
++++ b/src/Layers/xrRenderPC_R4/r4.cpp
+@@ -404,5 +404,12 @@ void CRender::create()
+ 	//	MSAA option dependencies
+ 	o.dx10_msaa = ps_r3_msaa && !o.dx11_hdr10;
+-	o.dx10_msaa_samples = o.dx11_hdr10 ? 1 : (1 << ps_r3_msaa);
++	// DLSS cannot take multisampled inputs: NGX's D3D11 path registers them with CUDA, which rejects MSAA
++	// textures, and every evaluate then fails (black image). It also replaces MSAA as the AA, so drop it.
++	if (o.dx10_msaa && ps_ssfx_upscaler == 2)
++	{
++		o.dx10_msaa = FALSE;
++		Msg("- UPSCALING : MSAA is disabled while DLSS is active");
++	}
++	o.dx10_msaa_samples = o.dx10_msaa ? (1 << ps_r3_msaa) : 1;
+ 
+ 	o.dx10_msaa_opt = ps_r2_ls_flags.test(R3FLAG_MSAA_OPT);
+diff --git a/src/Layers/xrRenderPC_R4/r4_rendertarget.cpp b/src/Layers/xrRenderPC_R4/r4_rendertarget.cpp
+index be745cb..7038a88 100644
+--- a/src/Layers/xrRenderPC_R4/r4_rendertarget.cpp
++++ b/src/Layers/xrRenderPC_R4/r4_rendertarget.cpp
+@@ -531,12 +531,18 @@ CRenderTarget::CRenderTarget()
+ 		}
+ 
++		// Textures DLSS reads must be created with UAV binding. NGX's D3D11 path reads its inputs from CUDA,
++		// and for a plain SRV|RTV texture it read unrelated GPU memory instead (a G-buffer, a game texture)
++		// while the UAV-bound output was fine; the same inputs copied into SL's own UAV|SRV|RTV textures
++		// worked. Upscaler changes restart the video device, so the flag always matches the current mode.
++		const bool dlss_in = ps_ssfx_upscaler == 2;
++
+ 		// generic(LDR) RTs
+ 		//LV - we should change their formats into D3DFMT_A16B16G16R16F for better HDR support.
+ 		if (RImplementation.o.dx11_hdr10) {
+-			rt_Generic_0.create(r2_RT_generic0, w, h, D3DFMT_A16B16G16R16F, 1);
++			rt_Generic_0.create(r2_RT_generic0, w, h, D3DFMT_A16B16G16R16F, 1, dlss_in);
+ 			rt_Generic_1.create(r2_RT_generic1, w, h, D3DFMT_A16B16G16R16F, 1);
+ 			rt_Generic.create(r2_RT_generic, w, h, D3DFMT_A16B16G16R16F, 1);
+ 		} else {
+-			rt_Generic_0.create(r2_RT_generic0, w, h, D3DFMT_A8R8G8B8, 1);
++			rt_Generic_0.create(r2_RT_generic0, w, h, D3DFMT_A8R8G8B8, 1, dlss_in);
+ 			rt_Generic_1.create(r2_RT_generic1, w, h, D3DFMT_A8R8G8B8, 1);
+ 			rt_Generic.create(r2_RT_generic, w, h, D3DFMT_A8R8G8B8, 1);
+@@ -558,5 +564,5 @@ CRenderTarget::CRenderTarget()
+ 		// TYPELESS and depth-stencil resources. Resolve the depth into a plain R32_FLOAT RT at the scene
+ 		// (Real_*) resolution and hand DLSS that instead.
+-		rt_dlss_depth.create("$user$dlss_depth", w, h, D3DFMT_R32F, 1);
++		rt_dlss_depth.create("$user$dlss_depth", w, h, D3DFMT_R32F, 1, dlss_in);
+ 
+ 		// DLSS exposure input. Per ProgrammingGuideDLSS.md: if kBufferTypeExposure is not provided, DLSS
+@@ -564,5 +570,5 @@ CRenderTarget::CRenderTarget()
+ 		// tonemapped, so auto-exposure re-grades it every frame -- visible as flickering false colours.
+ 		// A 1x1 buffer holding 1.0 pins the exposure and makes the result deterministic.
+-		rt_dlss_exposure.create("$user$dlss_exposure", 1, 1, D3DFMT_R32F, 1);
++		rt_dlss_exposure.create("$user$dlss_exposure", 1, 1, D3DFMT_R32F, 1, dlss_in);
+ 
+ 		// Dedicated UI render target at display resolution.
+@@ -625,5 +631,5 @@ CRenderTarget::CRenderTarget()
+ 			rt_ssfx_prev_frame.create(r2_RT_ssfx_prev_frame, w, h, D3DFMT_A8R8G8B8); // Temp RT
+ 
+-		rt_ssfx_motion_vectors.create(r2_RT_ssfx_motion_vectors, w, h, D3DFMT_A16B16G16R16F, SampleCount); // HUD mask & Velocity buffer
++		rt_ssfx_motion_vectors.create(r2_RT_ssfx_motion_vectors, w, h, D3DFMT_A16B16G16R16F, SampleCount, dlss_in); // HUD mask & Velocity buffer (UAV: DLSS input)
+ 		
+ 		rt_ssfx.create(r2_RT_ssfx, w, h, D3DFMT_A8R8G8B8); // Temp RT
+diff --git a/src/Layers/xrRenderPC_R4/r4_rendertarget_phase_combine.cpp b/src/Layers/xrRenderPC_R4/r4_rendertarget_phase_combine.cpp
+index 7f90b0a..8dc2f87 100644
+--- a/src/Layers/xrRenderPC_R4/r4_rendertarget_phase_combine.cpp
++++ b/src/Layers/xrRenderPC_R4/r4_rendertarget_phase_combine.cpp
+@@ -614,12 +614,7 @@ void CRenderTarget::phase_combine()
+ 			RCache.Invalidate(); // SL clobbers context state (eDisableCLStateTracking is the SL default)
+ 
+-			// Diagnostic: with ssfx_dlss_bypass the evaluate still runs but its result is thrown away and
+-			// scene_aa gets the plain copy instead. If the image is correct in that mode the rest of the
+-			// chain is fine and the problem is DLSS's output; if it is still wrong, the evaluate is
+-			// clobbering pipeline state that we fail to restore. Sizes only match at DLAA.
+-			const bool bypass = (ps_ssfx_dlss_bypass != 0)
+-				&& (Device.Real_Width == Device.Target_Width) && (Device.Real_Height == Device.Target_Height);
+-			if (!upscaled || bypass)
+-				HW.pContext->CopyResource(rt_sceneAA->pSurface, rt_Generic_0->pSurface); // keep scene_aa fed
++			// Keep scene_aa fed if the evaluate failed. CopyResource needs equal sizes, i.e. DLAA only.
++			if (!upscaled && Device.Real_Width == Device.Target_Width && Device.Real_Height == Device.Target_Height)
++				HW.pContext->CopyResource(rt_sceneAA->pSurface, rt_Generic_0->pSurface);
+ 
+ 			g_SLWrapper.EndSceneResolution();

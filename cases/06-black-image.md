@@ -1,6 +1,6 @@
 # 06. 모두 "성공"인데 검은 화면
 
-> 공개 엔진 코드 · 이식 작업이라 전체 코드는 올리지 않고, 고친 부분만 인용합니다
+> 공개 엔진 코드 · 코드: [`samples/dlss_black_image_fix.diff`](../samples/dlss_black_image_fix.diff) (이식한 전체 코드가 아니라 이식하면서 고친 부분만)
 
 ## 문제
 
@@ -46,10 +46,16 @@ rt_Generic_0.create(r2_RT_generic0, w, h, D3DFMT_A8R8G8B8, 1, dlss_in);
 rt_dlss_depth.create("$user$dlss_depth", w, h, D3DFMT_R32F, 1, dlss_in);
 ```
 
+[`dlss_black_image_fix.diff`](../samples/dlss_black_image_fix.diff)는 화면이 검게 나오던 첫 이식 코드와 수정 후 코드의 차이입니다. 함께 고친 것도 들어 있습니다.
+- DLSS가 지원하지 않는 MSAA(다른 방식의 계단 현상 제거)를 자동으로 끕니다.
+- 투영 행렬의 역행렬 계산을 바로잡았습니다.
+- 위에서 쓴 진단용 스위치를 제거했습니다.
+
+이식한 코드 위에서 바뀐 부분이라 공개 엔진에 바로 적용되지는 않습니다.
+
 ## 결과
 
 RTX 2060에서 화면이 정상으로 나왔습니다. 원래 해상도로 처리하는 모드와, 1280×720으로 그려 1920×1080으로 키우는 모드를 모두 확인했습니다.
-확인이 끝난 뒤 진단용 스위치는 코드에서 뺐습니다.
 
 ## 한계
 

@@ -1,6 +1,6 @@
 # 05. 바뀐 데이터만 처리하기
 
-> 공개 엔진 코드 · 코드: [`samples/cbuffer_dirty_list.diff`](../samples/cbuffer_dirty_list.diff) · 측정 원본: [`samples/cbuffer_measurements/`](../samples/cbuffer_measurements)
+> 공개 엔진 코드 · 코드: [바뀐 줄만 보기](../samples/cbuffer_dirty_list.diff), [수정한 파일 4개](../samples/cbuffer_dirty_list) · 측정 원본: [`samples/cbuffer_measurements/`](../samples/cbuffer_measurements)
 
 ## 문제
 

@@ -25,8 +25,8 @@
 ## 공개 범위
 
 - **01, 05**는 기본 게임과 공개 엔진에서 한 작업이라 코드를 함께 올렸습니다. 05에는 프레임 시간 측정 원본도 있습니다.
-- **06**도 공개 엔진에서 한 작업이지만, 다른 개발자의 공개 코드를 이식한 것이라 고친 부분만 인용했습니다.
-- **02, 03, 04**는 S.T.A.L.K.E.R. Anomaly 기반 모드 팀에서 한 작업입니다. 코드가 공개되어 있지 않아 글만 있고, 프로젝트 이름은 적지 않았습니다.
+- **06**도 공개 엔진에서 한 작업이지만, 다른 개발자의 공개 코드를 이식한 것이라 이식하면서 고친 부분만 올렸습니다.
+- **02, 03, 04**는 S.T.A.L.K.E.R. Anomaly 기반 모드 팀에서 한 작업입니다. 팀 코드는 공개되어 있지 않아 글로만 정리했고, 프로젝트 이름은 적지 않았습니다. 04에서 병목을 찾는 데 쓴 기록 로그만 공개 엔진으로 옮겨 실었습니다.
 
 ## AI를 어떻게 썼나
 
@@ -47,7 +47,7 @@
 
 ## 라이선스
 
-- `samples/cbuffer_dirty_list.diff`는 GSC Game World의 엔진 소스를 고친 것입니다. `samples/trader_restock_purge.script`의 주석과 사례 글에도 엔진 코드 몇 줄이 인용되어 있습니다.
+- `samples/`의 `cbuffer_dirty_list.diff`, `cbuffer_dirty_list/`, `dlss_black_image_fix.diff`, `frame_timeline.diff`는 GSC Game World의 엔진 소스와 그 개조판을 고친 것입니다. `samples/trader_restock_purge.script`의 주석과 사례 글에도 엔진 코드 몇 줄이 인용되어 있습니다.
   엔진 코드에는 [GSC 라이선스](samples/LICENSE-GSC.txt)가 적용되며 **상업적으로 쓸 수 없습니다.**
 - 글과 나머지 스크립트에는 별도의 공개 라이선스를 붙이지 않았습니다.
 - 이 저장소는 GSC Game World나 xray-monolith 프로젝트와 관련이 없습니다.
